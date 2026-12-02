@@ -1,11 +1,12 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
-// Single-process reference model. Amounts are integer minor units in one currency.
+// Reference model. Amounts are integer minor units in one currency.
 export class Wallet {
   #balances;
   #currency;
   #providerSecret;
   #now;
+  #store;
   #adjustmentProposers;
   #adjustmentApprovers;
   #operations = new Map();
@@ -15,7 +16,7 @@ export class Wallet {
   #journal = [];
 
   constructor(balances, {
-    currency = 'USD', providerSecret, adjustmentProposers = [], adjustmentApprovers = [], now = Date.now,
+    currency = 'USD', providerSecret, adjustmentProposers = [], adjustmentApprovers = [], now = Date.now, store,
   } = {}) {
     if (typeof currency !== 'string' || !/^[A-Z]{3}$/.test(currency)) throw new Error('Invalid currency');
     if (providerSecret !== undefined && (!Buffer.isBuffer(providerSecret) || providerSecret.length === 0)) {
@@ -30,9 +31,52 @@ export class Wallet {
     for (const balance of this.#balances.values()) {
       if (!Number.isSafeInteger(balance) || balance < 0) throw new Error('Invalid balance');
     }
+    this.#store = store;
+    if (store) store.update((state) => {
+      if (state) this.#restore(state);
+      return this.#snapshot();
+    });
+  }
+
+  #snapshot() {
+    return {
+      version: 1, currency: this.#currency, balances: [...this.#balances],
+      operations: [...this.#operations], depositsByReference: [...this.#depositsByReference],
+      providerEvents: [...this.#providerEvents], exceptions: [...this.#exceptions], journal: this.#journal,
+    };
+  }
+
+  #restore(state) {
+    if (state.version !== 1 || state.currency !== this.#currency) throw new Error('Incompatible ledger snapshot');
+    this.#balances = new Map(state.balances);
+    this.#operations = new Map(state.operations);
+    this.#depositsByReference = new Map(state.depositsByReference);
+    this.#providerEvents = new Map(state.providerEvents);
+    this.#exceptions = new Map(state.exceptions);
+    this.#journal = state.journal;
+  }
+
+  #refresh() {
+    if (this.#store) this.#restore(this.#store.read());
+  }
+
+  #mutate(change) {
+    if (!this.#store) return change();
+    let result;
+    this.#store.update((state) => {
+      this.#restore(state);
+      result = change();
+      return this.#snapshot();
+    });
+    return result;
   }
 
   available(account) {
+    this.#refresh();
+    return this.#available(account);
+  }
+
+  #available(account) {
     if (!this.#balances.has(account)) throw new Error('Unknown account');
     let available = this.#balances.get(account);
     for (const { intent, state } of this.#operations.values()) {
@@ -42,14 +86,17 @@ export class Wallet {
   }
 
   get journal() {
+    this.#refresh();
     return structuredClone(this.#journal);
   }
 
   get providerExceptions() {
+    this.#refresh();
     return structuredClone([...this.#exceptions.values()]);
   }
 
   get postedProviderMovements() {
+    this.#refresh();
     const movements = [];
     for (const [id, { intent, state }] of this.#operations) {
       if (state !== 'posted' || !['deposit', 'withdrawal'].includes(intent.kind)) continue;
@@ -64,6 +111,7 @@ export class Wallet {
   }
 
   get pendingPayouts() {
+    this.#refresh();
     const payouts = [];
     for (const [id, operation] of this.#operations) {
       if (operation.state === 'held') {
@@ -85,11 +133,15 @@ export class Wallet {
   }
 
   #requireFunds(account, amount) {
-    if (this.available(account) < amount) throw new Error('Insufficient funds');
+    if (this.#available(account) < amount) throw new Error('Insufficient funds');
   }
 
   // Staff IDs must come from the authenticated caller context.
   proposeAdjustment(id, actor, { account, delta, reason }) {
+    return this.#mutate(() => this.#proposeAdjustment(id, actor, account, delta, reason));
+  }
+
+  #proposeAdjustment(id, actor, account, delta, reason) {
     if (typeof actor !== 'string' || !actor || !this.#adjustmentProposers.has(actor)) {
       throw new Error('Adjustment proposal permission required');
     }
@@ -105,6 +157,10 @@ export class Wallet {
   }
 
   approveAdjustment(id, approver) {
+    return this.#mutate(() => this.#approveAdjustment(id, approver));
+  }
+
+  #approveAdjustment(id, approver) {
     if (typeof approver !== 'string' || !approver || !this.#adjustmentApprovers.has(approver)) {
       throw new Error('Adjustment approval permission required');
     }
@@ -124,6 +180,10 @@ export class Wallet {
   }
 
   transfer(id, account, recipient, amount) {
+    this.#mutate(() => this.#transfer(id, account, recipient, amount));
+  }
+
+  #transfer(id, account, recipient, amount) {
     const intent = { kind: 'transfer', account, recipient, amount };
     if (this.#begin(id, intent)) return;
     this.#requireFunds(account, amount);
@@ -137,6 +197,10 @@ export class Wallet {
   }
 
   holdWithdrawal(id, account, destination, amount) {
+    this.#mutate(() => this.#holdWithdrawal(id, account, destination, amount));
+  }
+
+  #holdWithdrawal(id, account, destination, amount) {
     if (typeof destination !== 'string' || !destination) throw new Error('Invalid destination');
     const intent = Object.freeze({ kind: 'withdrawal', account, destination, amount });
     if (this.#begin(id, intent)) return;
@@ -145,6 +209,10 @@ export class Wallet {
   }
 
   registerDeposit(id, account, reference, amount) {
+    this.#mutate(() => this.#registerDeposit(id, account, reference, amount));
+  }
+
+  #registerDeposit(id, account, reference, amount) {
     if (!this.#balances.has(account)) throw new Error('Unknown account');
     if (typeof reference !== 'string' || !reference) throw new Error('Invalid provider reference');
     const intent = { kind: 'deposit', account, reference, amount };
@@ -155,14 +223,21 @@ export class Wallet {
   }
 
   async submitWithdrawal(id, provider) {
-    const operation = this.#operations.get(id);
-    if (operation?.intent.kind !== 'withdrawal') throw new Error('Unknown withdrawal');
-    if (operation.state !== 'held') return operation.state;
-
-    const payout = Object.freeze({ id, ...operation.intent });
+    const submission = this.#mutate(() => {
+      const operation = this.#operations.get(id);
+      if (operation?.intent.kind !== 'withdrawal') throw new Error('Unknown withdrawal');
+      if (operation.state !== 'held') return { state: operation.state };
+      operation.submitted = true;
+      return { payout: Object.freeze({ id, ...operation.intent }) };
+    });
+    if (!submission.payout) return submission.state;
     // The provider adapter must resolve by ID and deduplicate any submission.
-    operation.submitted = true;
-    const outcome = await provider.resolveOrSubmit(payout);
+    const outcome = await provider.resolveOrSubmit(submission.payout);
+    return this.#mutate(() => this.#finishWithdrawal(id, outcome));
+  }
+
+  #finishWithdrawal(id, outcome) {
+    const operation = this.#operations.get(id);
     if (outcome === 'unknown') return operation.state;
     if (outcome !== 'settled' && outcome !== 'failed') throw new Error('Unknown provider outcome');
     if (this.#applyProviderOutcome(id, operation, outcome) === 'conflict') {
@@ -221,7 +296,10 @@ export class Wallet {
         !Number.isSafeInteger(event.amount) || event.amount <= 0 ||
         typeof event.currency !== 'string') return 'invalid';
 
-    const { id: eventId, kind, reference, outcome, amount, currency } = event;
+    return this.#mutate(() => this.#applyVerifiedProviderEvent(event));
+  }
+
+  #applyVerifiedProviderEvent({ id: eventId, kind, reference, outcome, amount, currency }) {
     const fingerprint = JSON.stringify([kind, reference, outcome, amount, currency]);
     const previous = this.#providerEvents.get(eventId);
     if (previous !== undefined) {
